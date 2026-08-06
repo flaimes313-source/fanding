@@ -1,4 +1,4 @@
-# api/bybit.py - ДОБАВЛЯЕМ НОВЫЙ МЕТОД
+# api/bybit.py
 import aiohttp
 import asyncio
 from typing import Dict, List, Any, Optional
@@ -17,7 +17,7 @@ class BybitAPI:
         self.base_url = "https://api.bybit.com"
         self.session = None
         self._cache = {}
-        self._cache_timeout = 30  # 30 секунд кэш
+        self._cache_timeout = 30
         
     async def initialize(self):
         """Инициализация HTTP сессии"""
@@ -35,7 +35,7 @@ class BybitAPI:
         return (datetime.now() - timestamp).total_seconds() < self._cache_timeout
         
     async def _make_request(self, endpoint: str, params: Dict = None, max_retries: int = 3) -> Dict:
-        """Выполнение HTTP запроса к публичному API с повторными попытками"""
+        """Выполнение HTTP запроса к публичному API"""
         for attempt in range(max_retries):
             try:
                 url = f"{self.base_url}{endpoint}"
@@ -64,8 +64,7 @@ class BybitAPI:
     
     async def get_all_tickers_batch(self) -> Dict[str, Dict]:
         """
-        ПОЛУЧАЕМ ДАННЫЕ ПО ВСЕМ ФЬЮЧЕРСАМ ОДНИМ ЗАПРОСОМ!
-        Это ключевой метод для быстрого сканирования
+        Получаем данные по ВСЕМ фьючерсам ОДНИМ ЗАПРОСОМ
         """
         try:
             cache_key = "all_tickers_batch"
@@ -81,12 +80,34 @@ class BybitAPI:
             })
             
             result = {}
+            
             if response and response.get('retCode') == 0:
                 data = response.get('result', {}).get('list', [])
+                
+                # Логируем первый элемент для отладки
+                if data:
+                    logger.info(f"🔍 Пример данных API (первый элемент):")
+                    first_item = data[0]
+                    for key, value in first_item.items():
+                        logger.info(f"   {key}: {value} (тип: {type(value).__name__})")
                 
                 for item in data:
                     symbol = item.get('symbol')
                     if symbol and symbol.endswith('USDT'):
+                        # ПРОБЛЕМА: правильное поле для funding rate
+                        # Bybit API использует "fundingRate" (с большой R)
+                        funding_rate = item.get('fundingRate', 0)
+                        
+                        # Если fundingRate не найден, пробуем другие варианты
+                        if funding_rate == 0:
+                            funding_rate = item.get('funding_rate', 0)
+                        
+                        # Проверяем, что funding_rate - это число
+                        try:
+                            funding_rate = float(funding_rate)
+                        except (ValueError, TypeError):
+                            funding_rate = 0
+                        
                         result[symbol] = {
                             'symbol': symbol,
                             'last_price': float(item.get('lastPrice', 0)),
@@ -94,18 +115,30 @@ class BybitAPI:
                             'index_price': float(item.get('indexPrice', 0)),
                             'volume_24h': float(item.get('volume24h', 0)),
                             'turnover_24h': float(item.get('turnover24h', 0)),
-                            'funding_rate': float(item.get('fundingRate', 0)),
+                            'funding_rate': funding_rate,  # ← ИСПРАВЛЕНО
                             'open_interest': float(item.get('openInterest', 0))
                         }
+                
+                # Логируем найденные funding rate для отладки
+                funding_rates = {}
+                for sym, data in list(result.items())[:10]:
+                    funding_rates[sym] = data.get('funding_rate', 0)
+                
+                logger.info(f"📊 Примеры funding rate (первые 10):")
+                for sym, rate in funding_rates.items():
+                    logger.info(f"   {sym}: {rate:.6f} ({rate*100:.4f}%)")
                 
                 logger.info(f"✅ Получены данные по {len(result)} фьючерсам")
                 self._cache[cache_key] = (datetime.now(), result)
                 return result
+            else:
+                logger.error(f"❌ Ошибка API: {response}")
+                return {}
                 
-            return {}
-            
         except Exception as e:
             logger.error(f"❌ Ошибка получения данных: {e}")
+            import traceback
+            traceback.print_exc()
             return {}
             
     async def get_all_futures_symbols(self) -> List[str]:
@@ -156,14 +189,12 @@ class BybitAPI:
         ]
             
     async def get_ticker(self, symbol: str) -> Dict[str, Any]:
-        """Получение данных тикера для символа (для детального анализа)"""
+        """Получение данных тикера для символа"""
         try:
-            # Сначала пробуем получить из батч-данных
             batch_data = await self.get_all_tickers_batch()
             if symbol in batch_data:
                 return batch_data[symbol]
                 
-            # Если нет в батче, делаем отдельный запрос
             cache_key = self._get_cache_key(symbol, 'ticker')
             if self._is_cache_valid(cache_key):
                 _, data = self._cache[cache_key]
@@ -179,16 +210,24 @@ class BybitAPI:
             if response and response.get('retCode') == 0:
                 data = response.get('result', {}).get('list', [])
                 if data:
-                    ticker = data[0]
+                    item = data[0]
+                    funding_rate = item.get('fundingRate', 0)
+                    if funding_rate == 0:
+                        funding_rate = item.get('funding_rate', 0)
+                    try:
+                        funding_rate = float(funding_rate)
+                    except (ValueError, TypeError):
+                        funding_rate = 0
+                        
                     result = {
-                        'symbol': ticker.get('symbol'),
-                        'last_price': float(ticker.get('lastPrice', 0)),
-                        'mark_price': float(ticker.get('markPrice', 0)),
-                        'index_price': float(ticker.get('indexPrice', 0)),
-                        'volume_24h': float(ticker.get('volume24h', 0)),
-                        'turnover_24h': float(ticker.get('turnover24h', 0)),
-                        'funding_rate': float(ticker.get('fundingRate', 0)),
-                        'open_interest': float(ticker.get('openInterest', 0))
+                        'symbol': item.get('symbol'),
+                        'last_price': float(item.get('lastPrice', 0)),
+                        'mark_price': float(item.get('markPrice', 0)),
+                        'index_price': float(item.get('indexPrice', 0)),
+                        'volume_24h': float(item.get('volume24h', 0)),
+                        'turnover_24h': float(item.get('turnover24h', 0)),
+                        'funding_rate': funding_rate,
+                        'open_interest': float(item.get('openInterest', 0))
                     }
                     self._cache[cache_key] = (datetime.now(), result)
                     return result
@@ -234,6 +273,10 @@ class BybitAPI:
         try:
             ticker = await self.get_ticker(symbol)
             funding_rate = ticker.get('funding_rate', 0)
+            
+            # Детальное логирование для отладки
+            if funding_rate == 0:
+                logger.debug(f"⚠️ Funding rate для {symbol} = 0, проверяем данные: {ticker}")
             
             now = datetime.utcnow()
             hour = now.hour

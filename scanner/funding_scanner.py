@@ -1,4 +1,4 @@
-# scanner/funding_scanner.py - ТОЛЬКО ПОЛОЖИТЕЛЬНЫЙ FUNDING
+# scanner/funding_scanner.py
 import asyncio
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta
@@ -26,8 +26,11 @@ class FundingScanner:
         self.profit_analyzer = ProfitAnalyzer(config)
         self.semaphore = asyncio.Semaphore(5)
         
-        # Кэш для отслеживания отправленных сигналов
-        self._sent_signals = {}  # symbol -> {funding_rate, last_sent_time}
+        # Кэш для истории funding (чтобы не делать 150 запросов)
+        self._funding_history_cache = {}
+        
+        # Кэш для отправленных сигналов
+        self._sent_signals = {}
         
     async def scan(self) -> List[Dict[str, Any]]:
         """
@@ -35,6 +38,9 @@ class FundingScanner:
         """
         logger.info("🔍 Начало сканирования (ТОЛЬКО положительный funding)")
         start_time = datetime.now()
+        
+        # Сбрасываем статистику фильтра
+        self.signal_filter.reset_stats()
         
         try:
             # Получаем данные по ВСЕМ фьючерсам ОДНИМ запросом
@@ -48,18 +54,13 @@ class FundingScanner:
             
             # Фильтруем ТОЛЬКО положительный funding
             candidates = []
-            search_window_seconds = self.config.SEARCH_WINDOW * 60  # 30 минут
+            search_window_seconds = self.config.SEARCH_WINDOW * 60  # 90 минут
             
             for symbol, ticker in all_tickers.items():
                 funding_rate = ticker.get('funding_rate', 0)
                 
-                # ⚠️ ТОЛЬКО ПОЛОЖИТЕЛЬНЫЙ FUNDING
+                # ТОЛЬКО ПОЛОЖИТЕЛЬНЫЙ FUNDING
                 if funding_rate <= 0:
-                    continue
-                    
-                # Проверяем объем
-                volume = ticker.get('turnover_24h', 0)
-                if volume < self.config.MIN_VOLUME:
                     continue
                     
                 # Проверяем время до funding
@@ -83,41 +84,59 @@ class FundingScanner:
                     
                 time_until = (next_funding - now).total_seconds()
                 
-                # Ищем за 30 минут до funding
+                # Ищем за 90 минут до funding
                 if time_until > search_window_seconds:
                     continue
                     
-                # Получаем историю funding для тренда
-                funding_history = await self.api.get_funding_history(symbol, 10)
-                
-                # Кандидат прошел проверку
+                # Кандидат прошел первичную проверку
                 candidates.append({
                     'symbol': symbol,
                     'funding_rate': funding_rate,
-                    'volume': volume,
+                    'volume': ticker.get('turnover_24h', 0),
                     'open_interest': ticker.get('open_interest', 0),
                     'time_until': time_until,
                     'funding_time': next_funding,
                     'ticker_data': ticker,
-                    'funding_history': funding_history
                 })
                 
             logger.info(f"📊 Найдено {len(candidates)} кандидатов с положительным funding")
             
             if not candidates:
                 logger.info("✅ Нет кандидатов с положительным funding")
+                self.signal_filter.print_stats()
                 return []
                 
+            # Получаем историю funding ДЛЯ ВСЕХ кандидатов ОДНИМ ЗАПРОСОМ (оптимизация)
+            # Сначала проверяем кэш
+            symbols_to_fetch = [c['symbol'] for c in candidates if c['symbol'] not in self._funding_history_cache]
+            
+            if symbols_to_fetch:
+                logger.info(f"📊 Получаем историю funding для {len(symbols_to_fetch)} монет...")
+                # Получаем историю для всех кандидатов (с ограничением)
+                for symbol in symbols_to_fetch[:20]:  # Ограничиваем 20 монетами для скорости
+                    try:
+                        history = await self.api.get_funding_history(symbol, 5)
+                        self._funding_history_cache[symbol] = history
+                        await asyncio.sleep(0.1)  # Небольшая задержка
+                    except Exception as e:
+                        logger.debug(f"Ошибка получения истории для {symbol}: {e}")
+                        self._funding_history_cache[symbol] = []
+            
             # Детальный анализ кандидатов
             signals = []
             
             for candidate in candidates:
+                # Добавляем историю из кэша
+                candidate['funding_history'] = self._funding_history_cache.get(candidate['symbol'], [])
                 result = await self._analyze_candidate(candidate)
                 if result:
                     # Проверяем, не отправляли ли уже такой сигнал
                     if not self._is_duplicate(result):
                         signals.append(result)
                     
+            # Выводим статистику фильтрации
+            self.signal_filter.print_stats()
+            
             # Сортируем по рейтингу
             signals.sort(key=lambda x: x['score'], reverse=True)
             top_signals = signals[:self.config.TOP_SIGNALS]
@@ -144,16 +163,14 @@ class FundingScanner:
             time_diff = (current_time - last_data['time']).total_seconds()
             
             # Если прошло меньше 2 минут и funding почти не изменился - дубликат
-            if time_diff < 120:  # 2 минуты
+            if time_diff < 120:
                 if abs(funding_rate - last_data['funding_rate']) < 0.0001:
                     return True
                     
-        # Сохраняем новый сигнал
         self._sent_signals[symbol] = {
             'funding_rate': funding_rate,
             'time': current_time
         }
-        
         return False
         
     async def _analyze_candidate(self, candidate: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -175,7 +192,7 @@ class FundingScanner:
             # Расчет спреда
             spread = (futures_price - spot_price) / spot_price if spot_price > 0 else 0
             
-            # Проверяем спред (макс 0.15%)
+            # Проверяем спред
             if abs(spread) > self.config.MAX_SPREAD:
                 return None
                 
@@ -192,7 +209,7 @@ class FundingScanner:
             # Комиссии
             fees = self.fee_calculator.calculate_all_fees(symbol)
             
-            # Расчет прибыли (только положительный funding)
+            # Расчет прибыли
             profit_analysis = self.profit_analyzer.calculate_net_profit(
                 symbol=symbol,
                 funding_rate=candidate['funding_rate'],
@@ -201,11 +218,15 @@ class FundingScanner:
                 futures_price=futures_price,
                 fees=fees,
                 slippage=slippage,
-                leverage=1  # Без плеча
+                leverage=1
             )
             
+            # Проверяем минимальную прибыль
+            if profit_analysis['net_profit'] < self.config.MIN_NET_PROFIT:
+                return None
+                
             # Анализ тренда funding
-            funding_trend = self._analyze_funding_trend(candidate['funding_history'])
+            funding_trend = self._analyze_funding_trend(candidate.get('funding_history', []))
             
             # Расчет OI score
             oi_score = self._calculate_oi_score(candidate['open_interest'])
@@ -237,7 +258,7 @@ class FundingScanner:
                 'oi_score': oi_score
             }
             
-            # Добавляем рейтинг (с учетом тренда и OI)
+            # Добавляем рейтинг
             result['score'] = self.scorer.calculate_score_with_trend(result, funding_trend, oi_score)
             result['grade'] = self.scorer.get_grade(result['score'])
             result['recommendation'] = self.scorer.get_recommendation_with_trend(result, funding_trend)
@@ -251,12 +272,6 @@ class FundingScanner:
     def _analyze_funding_trend(self, funding_history: List[Dict]) -> Dict[str, Any]:
         """
         Анализ тренда funding rate
-        
-        Args:
-            funding_history: История funding rate
-            
-        Returns:
-            Словарь с анализом тренда
         """
         if not funding_history or len(funding_history) < 3:
             return {
@@ -266,19 +281,16 @@ class FundingScanner:
                 'is_positive': False
             }
             
-        # Берем последние значения
-        recent = funding_history[:5]  # последние 5 записей
+        recent = funding_history[:5]
         rates = [item['funding_rate'] for item in recent]
         
-        # Рассчитываем изменение
         if len(rates) >= 3:
-            first_avg = sum(rates[-3:]) / 3  # среднее за последние 3
-            last_rate = rates[0]  # самый свежий
+            first_avg = sum(rates[-3:]) / 3
+            last_rate = rates[0]
             
             change = last_rate - first_avg
             change_percent = (change / first_avg * 100) if first_avg != 0 else 0
             
-            # Определяем тренд
             if change > 0.0001:
                 trend = 'up'
                 strength = min(abs(change_percent) / 10, 100)
@@ -304,7 +316,6 @@ class FundingScanner:
                 'change_percent': change_percent,
                 'current_rate': rates[0] if rates else 0,
                 'avg_rate': first_avg,
-                'history': rates[:5]
             }
             
         return {
@@ -324,4 +335,4 @@ class FundingScanner:
             if open_interest >= threshold:
                 return score
                 
-        return 20  # Минимальный балл
+        return 20

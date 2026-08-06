@@ -55,6 +55,9 @@ class TelegramBot:
             self.application.add_handler(CommandHandler("scan_stop", self.scan_stop_command))
             self.application.add_handler(CommandHandler("scan_status", self.scan_status_command))
             
+            # ТЕСТОВАЯ КОМАНДА ДЛЯ ПРОВЕРКИ FUNDING
+            self.application.add_handler(CommandHandler("test_funding", self.test_funding_command))
+            
             self.application.add_handler(CallbackQueryHandler(self.button_callback))
             
             logger.info("✅ Telegram бот инициализирован")
@@ -77,19 +80,93 @@ class TelegramBot:
                 logger.error(f"❌ Ошибка запуска поллинга: {e}")
                 self.is_running = False
                 
+    # ============ ТЕСТОВАЯ КОМАНДА ============
+    
+    async def test_funding_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """
+        Команда /test_funding - тест получения funding rate
+        Проверяет, правильно ли бот получает funding rate от API Bybit
+        """
+        try:
+            await update.message.reply_text("⏳ Проверка получения funding rate...")
+            
+            # Проверяем популярные монеты
+            symbols = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT', 'XRPUSDT', 'ADAUSDT']
+            
+            message = "🔍 <b>ТЕСТ ПОЛУЧЕНИЯ FUNDING RATE</b>\n\n"
+            message += "Проверка полей fundingRate из API Bybit:\n\n"
+            
+            total_positive = 0
+            total_zero = 0
+            
+            for symbol in symbols:
+                try:
+                    # Получаем данные через API
+                    ticker = await self.scheduler.api.get_ticker(symbol)
+                    
+                    if ticker:
+                        funding_rate = ticker.get('funding_rate', 0)
+                        last_price = ticker.get('last_price', 0)
+                        volume = ticker.get('turnover_24h', 0)
+                        
+                        if funding_rate > 0:
+                            status = "🟢"
+                            total_positive += 1
+                        elif funding_rate < 0:
+                            status = "🔴"
+                            total_positive += 1
+                        else:
+                            status = "⚪"
+                            total_zero += 1
+                            
+                        message += (
+                            f"{status} <b>{symbol}</b>\n"
+                            f"   Funding: <b>{funding_rate:.6f}</b> ({funding_rate*100:.4f}%)\n"
+                            f"   Цена: ${last_price:,.2f}\n"
+                            f"   Объем: {volume:,.0f}\n\n"
+                        )
+                    else:
+                        message += f"❌ <b>{symbol}</b> - Нет данных\n\n"
+                        total_zero += 1
+                        
+                except Exception as e:
+                    message += f"❌ <b>{symbol}</b> - Ошибка: {str(e)[:50]}\n\n"
+                    total_zero += 1
+                    
+            # Добавляем статистику
+            message += "-" * 30 + "\n"
+            message += f"📊 <b>Итог:</b>\n"
+            message += f"   С положительным funding: {total_positive}\n"
+            message += f"   С нулевым funding: {total_zero}\n"
+            message += f"   Всего проверено: {len(symbols)}\n\n"
+            
+            if total_zero == len(symbols):
+                message += "⚠️ <b>ВНИМАНИЕ!</b> Все монеты показывают funding = 0.\n"
+                message += "Это может означать проблему с API или парсингом.\n"
+                message += "Проверьте логи для деталей."
+            elif total_positive > 0:
+                message += "✅ <b>OK!</b> Funding rate получается корректно.\n"
+                message += "Бот должен находить сигналы."
+                
+            await update.message.reply_text(message, parse_mode=ParseMode.HTML)
+            
+        except Exception as e:
+            logger.error(f"Ошибка в test_funding: {e}")
+            await update.message.reply_text(
+                f"❌ <b>Ошибка тестирования</b>\n\n{str(e)}",
+                parse_mode=ParseMode.HTML
+            )
+                
     # ============ КОМАНДЫ УПРАВЛЕНИЯ ============
     
     async def scan_start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Команда /scan_start - запуск сканирования"""
-        # Проверяем, откуда пришел вызов (из сообщения или из кнопки)
         if update.callback_query:
-            # Если из кнопки - отвечаем через callback
             query = update.callback_query
             await query.answer()
             chat_id = query.message.chat_id
             send_func = query.message.reply_text
         else:
-            # Если из команды - отвечаем через message
             chat_id = update.effective_chat.id
             send_func = update.message.reply_text
             
@@ -106,7 +183,6 @@ class TelegramBot:
             )
             return
             
-        # Запускаем сканирование
         await send_func(
             "🚀 <b>Запуск сканирования...</b>\n\n"
             "Бот начинает сканирование funding rate.\n"
@@ -114,7 +190,6 @@ class TelegramBot:
             parse_mode=ParseMode.HTML
         )
         
-        # Запускаем задачу в фоне
         asyncio.create_task(self._run_scanner())
         
     async def _run_scanner(self):
@@ -131,7 +206,6 @@ class TelegramBot:
                     "success"
                 )
             
-            # Запускаем планировщик
             await self.scheduler.start()
             
         except Exception as e:
@@ -144,7 +218,6 @@ class TelegramBot:
                 
     async def scan_stop_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Команда /scan_stop - остановка сканирования"""
-        # Проверяем, откуда пришел вызов
         if update.callback_query:
             query = update.callback_query
             await query.answer()
@@ -165,7 +238,6 @@ class TelegramBot:
             )
             return
             
-        # Останавливаем сканирование
         await send_func(
             "⏹️ <b>Остановка сканирования...</b>\n\n"
             "Бот завершает текущее сканирование.",
@@ -186,7 +258,6 @@ class TelegramBot:
             
     async def scan_status_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Команда /scan_status - статус сканирования"""
-        # Проверяем, откуда пришел вызов
         if update.callback_query:
             query = update.callback_query
             await query.answer()
@@ -233,7 +304,8 @@ class TelegramBot:
             f"<b>Команды:</b>\n"
             "/scan_start - Запустить сканирование\n"
             "/scan_stop - Остановить сканирование\n"
-            "/scan_status - Этот статус"
+            "/scan_status - Этот статус\n"
+            "/test_funding - Проверить funding rate"
         )
         
         await send_func(message, parse_mode=ParseMode.HTML)
@@ -260,6 +332,7 @@ class TelegramBot:
                 InlineKeyboardButton("⚙️ Настройки", callback_data="settings")
             ],
             [
+                InlineKeyboardButton("🔍 Тест Funding", callback_data="test_funding"),
                 InlineKeyboardButton("ℹ️ Помощь", callback_data="help")
             ]
         ]
@@ -278,6 +351,7 @@ class TelegramBot:
             "/scan_start - Запустить сканирование\n"
             "/scan_stop - Остановить сканирование\n"
             "/scan_status - Статус сканирования\n"
+            "/test_funding - Проверить funding rate\n"
             "/stats - Статистика за 30 дней\n"
             "/top - Топ сигналов\n"
             "/history - История сигналов\n"
@@ -498,7 +572,10 @@ class TelegramBot:
             f"• Капитал: ${self.config.CAPITAL:,.0f}\n"
             f"• Топ сигналов: {self.config.TOP_SIGNALS}\n\n"
             f"<b>Фильтры:</b>\n"
+            f"• Min Funding: {self.config.MIN_FUNDING*100:.3f}%\n"
+            f"• Min Profit: ${self.config.MIN_NET_PROFIT:.2f}\n"
             f"• Min Volume: {self.config.MIN_VOLUME:,.0f}\n"
+            f"• Min OI: {self.config.MIN_OI:,.0f}\n"
             f"• Max Spread: {self.config.MAX_SPREAD*100:.2f}%\n"
             f"• Max Slippage: {self.config.MAX_SLIPPAGE*100:.2f}%\n\n"
             f"<b>Комиссии:</b>\n"
@@ -520,7 +597,8 @@ class TelegramBot:
             "<b>Команды управления:</b>\n"
             "/scan_start - Запустить сканирование\n"
             "/scan_stop - Остановить сканирование\n"
-            "/scan_status - Статус сканирования\n\n"
+            "/scan_status - Статус сканирования\n"
+            "/test_funding - Проверить funding rate\n\n"
             "<b>Команды статистики:</b>\n"
             "/stats - Статистика за 30 дней\n"
             "/top - Топ сигналов\n"
@@ -550,6 +628,8 @@ class TelegramBot:
             await self.scan_stop_command(update, context)
         elif data == "scan_status":
             await self.scan_status_command(update, context)
+        elif data == "test_funding":
+            await self.test_funding_command(update, context)
         elif data == "stats":
             await self.stats_command(update, context)
         elif data == "top":
